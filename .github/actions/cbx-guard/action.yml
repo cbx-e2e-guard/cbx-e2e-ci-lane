@@ -1,0 +1,231 @@
+# CloudBooster Guard CI plan check as a GitHub composite action (CB-923 / IAM-26). It downloads the pinned
+# cloudguard release binary (ci/cli-release.yml), checks that the release's SHA256SUMS is signed by
+# cloudguard's release key, which this file pins (CB-2383, the key the GitLab template pins), that the
+# signature names the `version` asked for, and that the binary matches its SHA-256 there, and runs
+# `cloudguard check <plan> --remote`. The signature is checked with gpgv, which GitHub's hosted
+# Ubuntu and macOS runners have; on a self-hosted runner without it, install GnuPG first. The step fails when a finding gates the change (exit 1) and on
+# a usage, auth or transport error (exit 2).
+#
+# GitHub resolves `uses: owner/repo/path@ref` on github.com only, and this repository lives on
+# GitLab. Each release publishes this file as cbx-guard-action.yml to the public package registry,
+# next to the binaries (ci/templates/public-release.ts), so copying it needs no token. Copy it into
+# the workflow repository (for example to .github/actions/cbx-guard/action.yml) and call it with
+# `uses: ./.github/actions/cbx-guard`. Set-up: docs/customer/ci-plan-upload.md. Usage, tokens and
+# exit codes: docs/ci-plan-ingest.md.
+#
+# It runs no Terraform. Call it in a job that runs none either, on a plan JSON another job wrote
+# and uploaded, as example-workflow.yml does: Terraform runs the pull request's code, and steps of
+# one job share a runner, so a job that plans must not hold the token.
+name: CloudBooster Guard plan check
+description: Run cloudguard check --remote on a Terraform plan JSON and gate the job on the verdict.
+author: CloudBooster
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  plan-path:
+    description: The plan JSON, e.g. from `terraform show -json tfplan > plan.json`.
+    required: true
+  api-url:
+    description: The Guard API base URL, e.g. https://guard.example.com.
+    required: true
+  token:
+    description: A Guard API token with the `ingest` scope. Pass a secret.
+    required: true
+  account:
+    description: The cloud account the plan targets. It must be connected to the token's org.
+    required: true
+  fail-on:
+    description: >-
+      An override of the gate: critical | high | watch | clean, a floor (that tier or worse fails the
+      step). Empty, the step fails on the tiers the repository's gate blocks, as the posted
+      cbxguard/ci-plan check does, and on critical without a pull request or a watched repository.
+    required: false
+    default: ""
+  version:
+    description: The cloudguard release tag, e.g. v0.7.0.
+    required: true
+  sha256:
+    description: >-
+      The binary's expected SHA-256 (its line in the release's SHA256SUMS). Checked as well as the
+      signed SHA256SUMS, never instead of it.
+    required: false
+    default: ""
+  download-token:
+    description: >-
+      Not needed for the public registry. A token for a private mirror of it (download-url), sent
+      as PRIVATE-TOKEN. Pass a secret.
+    required: false
+    default: ""
+  download-url:
+    description: >-
+      The generic package registry the release publishes to. Set it only for a mirror, which must
+      serve SHA256SUMS.sig too: the signature is checked against the key pinned here.
+    required: false
+    default: https://gitlab.com/api/v4/projects/cloudbooster.io%2Fplatform%2Fcbx-guard/packages/generic/cloudguard
+  args:
+    description: Extra cloudguard flags, e.g. "--region eu-central-1 --json".
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # First, so a run without secrets stops here with exit 2. A fork's pull_request run has none, and
+    # without the download token a private mirror would otherwise fail the download with curl's
+    # own exit code, before anything says the token is missing (DEV-095).
+    - name: Check the token
+      shell: bash
+      env:
+        CBX_GUARD_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        if [ -z "$CBX_GUARD_TOKEN" ]; then
+          echo "::error title=cbx-guard::the token input is empty: pass a secret with the ingest scope (a pull request from a fork gets no secrets)"
+          exit 2
+        fi
+        echo "::add-mask::$CBX_GUARD_TOKEN"
+
+    - name: Download and verify cloudguard
+      id: download
+      shell: bash
+      env:
+        CBX_GUARD_VERSION: ${{ inputs.version }}
+        CBX_GUARD_SHA256: ${{ inputs.sha256 }}
+        CBX_GUARD_DOWNLOAD_TOKEN: ${{ inputs.download-token }}
+        CBX_GUARD_DOWNLOAD_URL: ${{ inputs.download-url }}
+      run: |
+        set -euo pipefail
+        cbx_fail() { echo "::error title=cbx-guard::$*"; exit 2; }
+        [ -z "$CBX_GUARD_DOWNLOAD_TOKEN" ] || echo "::add-mask::$CBX_GUARD_DOWNLOAD_TOKEN"
+        echo "$CBX_GUARD_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' ||
+          cbx_fail "version must be a cloudguard release tag like v0.7.0 (got '$CBX_GUARD_VERSION')"
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64) cbx_asset=cloudguard-linux-x64 ;;
+          Linux/ARM64) cbx_asset=cloudguard-linux-arm64 ;;
+          macOS/X64) cbx_asset=cloudguard-darwin-x64 ;;
+          macOS/ARM64) cbx_asset=cloudguard-darwin-arm64 ;;
+          *) cbx_fail "no cloudguard binary for $RUNNER_OS/$RUNNER_ARCH" ;;
+        esac
+        if command -v sha256sum > /dev/null; then cbx_sha=(sha256sum); else cbx_sha=(shasum -a 256); fi
+        # cloudguard's release key (CB-2337, CB-2383), the one the GitLab template pins: its
+        # fingerprint, and the key itself, base64 of
+        # `gpg --export --export-options export-minimal <fingerprint>`. Each release's SHA256SUMS is
+        # signed with it (SHA256SUMS.sig, by the release job cli-sign, which checks that this file
+        # and the GitLab template pin the same key). The key is in this file and never downloaded,
+        # so files signed by any other key fail, whichever registry or mirror served them. The
+        # fingerprint is also published in the CI gate guide, outside the registry:
+        # https://docs.cloudbooster.io/docs/cbx-guard/ci-gate#release-signing-key
+        cbx_key_fpr="407FB5A979C2575AB21DB411AF05D062178FB05E"
+        cbx_key="mDMEaxGvzBYJKwYBBAHaRw8BAQdAb/LeZJNlOFcdXwEI84PYmpScLny+J2KL/kQ26wjEt/G0OkNsb3VkQm9vc3RlciBjbG91ZGd1YXJkIHJlbGVhc2UgPHNlY3VyaXR5QGNsb3VkYm9vc3Rlci5pbz6IrwQTFgoAVxYhBEB/tal5wldash20Ea8F0GIXj7BeBQJrEa/MGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDAsMwIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRCvBdBiF4+wXs8pAQDbPT1Cg6/rqbyv2RBcvRmW4Mdkq/MpX35QOQJGd/ZjBgEAo1HSQlIo0YUJqvxCyJiHT+qBxGlnJEUdLq6PApsZmwo="
+        { [ -n "$cbx_key_fpr" ] && [ -n "$cbx_key" ]; } ||
+          cbx_fail "this copy of the action pins no cloudguard release key, so it cannot verify the binary: copy the action again from a signed release (https://docs.cloudbooster.io/docs/cbx-guard/ci-gate)"
+        # GitHub's hosted Ubuntu and macOS runners have gpgv (GnuPG). A self-hosted runner may not.
+        if ! command -v gpgv > /dev/null; then
+          if [ "$RUNNER_OS" = macOS ]; then
+            cbx_fail "gpgv is not on PATH, and the cloudguard release is verified with it: add a step 'brew install gnupg' before this one, or use a GitHub-hosted macOS runner"
+          fi
+          cbx_fail "gpgv is not on PATH, and the cloudguard release is verified with it: install it on the runner ('sudo apt-get install -y gpgv' on Debian or Ubuntu), or use a GitHub-hosted runner"
+        fi
+
+        # cbx_fetch <url> <file>: the registry credential goes to the registry only. A redirect (to
+        # object storage) is followed in a second request that carries no credential.
+        cbx_fetch() {
+          local next
+          if [ -n "$CBX_GUARD_DOWNLOAD_TOKEN" ]; then
+            next=$(curl -fsS --proto '=https' --retry 3 -H "PRIVATE-TOKEN: $CBX_GUARD_DOWNLOAD_TOKEN" -o "$2" -w '%{redirect_url}' "$1") || return
+          else
+            next=$(curl -fsS --proto '=https' --retry 3 -o "$2" -w '%{redirect_url}' "$1") || return
+          fi
+          if [ -n "$next" ]; then
+            curl -fsSL --proto '=https' --retry 3 -o "$2" "$next"
+          fi
+        }
+
+        # cbx_verify <dir> <sums> <file>: <dir>/<file> must have its own line in <dir>/<sums> (GNU
+        # "hash  file" or binary-mode "hash *file", LF or CRLF) and match it. No line is a failure.
+        cbx_verify() {
+          awk -v f="$3" '{ sub(/\r$/, "") } length($1) == 64 && ($2 == f || $2 == "*" f) { print $1 "  " f }' \
+            "$1/$2" > "$1/$3.sha256"
+          [ -s "$1/$3.sha256" ] || cbx_fail "$2 has no SHA-256 line for $3"
+          (cd "$1" && "${cbx_sha[@]}" -c "$3.sha256") || cbx_fail "$3 does not match its SHA-256 in $2: not running it"
+        }
+
+        # The release: SHA256SUMS signed by the pinned key for this version, and the binary matching
+        # its line there. Nothing runs before all of it passes.
+        cbx_tmp="$RUNNER_TEMP/cbx-guard"
+        rm -rf "$cbx_tmp"
+        mkdir -p "$cbx_tmp"
+        cbx_registry="${CBX_GUARD_DOWNLOAD_URL%/}/$CBX_GUARD_VERSION"
+        cbx_fetch "$cbx_registry/$cbx_asset" "$cbx_tmp/$cbx_asset" ||
+          cbx_fail "could not download $cbx_registry/$cbx_asset: is $CBX_GUARD_VERSION a cloudguard release?"
+        cbx_mirror="a mirror must serve SHA256SUMS and SHA256SUMS.sig next to the binary, also with the checksum pinned (sha256)"
+        cbx_fetch "$cbx_registry/SHA256SUMS" "$cbx_tmp/SHA256SUMS" ||
+          cbx_fail "could not download $cbx_registry/SHA256SUMS: $cbx_mirror. Check download-url"
+        cbx_fetch "$cbx_registry/SHA256SUMS.sig" "$cbx_tmp/SHA256SUMS.sig" ||
+          cbx_fail "$CBX_GUARD_VERSION has no SHA256SUMS.sig, so it is not a signed release: set version to the release this action was copied from. If download-url is set, $cbx_mirror"
+        mkdir -m 700 "$cbx_tmp/gnupg"
+        printf '%s\n' "$cbx_key" | base64 -d > "$cbx_tmp/gnupg/release-key.gpg" ||
+          cbx_fail "the release key pinned in this action (cbx_key) is not base64"
+        cbx_status=$(gpgv --homedir "$cbx_tmp/gnupg" --status-fd 1 --keyring "$cbx_tmp/gnupg/release-key.gpg" \
+          "$cbx_tmp/SHA256SUMS.sig" "$cbx_tmp/SHA256SUMS" 2> /dev/null) || :
+        case "$cbx_status" in
+          *"[GNUPG:] EXPKEYSIG "* | *"[GNUPG:] REVKEYSIG "*)
+            cbx_fail "SHA256SUMS of $CBX_GUARD_VERSION is signed by an expired or revoked key, not by cloudguard's release key $cbx_key_fpr" ;;
+        esac
+        # VALIDSIG's last field is the signer's primary fingerprint.
+        printf '%s\n' "$cbx_status" | grep -q "^\[GNUPG:\] VALIDSIG .* $cbx_key_fpr\$" ||
+          cbx_fail "SHA256SUMS of $CBX_GUARD_VERSION has no valid signature by cloudguard's release key $cbx_key_fpr: not running the binary"
+        # The signature names the release it was made for (cli-sign's cloudguard-version@cloudbooster.io
+        # notation): SHA256SUMS names no version, so without it an older signed release served for
+        # this one would pass. gpgv shows only notations from the signed part. One signature only,
+        # so the notation is the one of the signature checked above.
+        [ "$(printf '%s\n' "$cbx_status" | grep -c '^\[GNUPG:\] NEWSIG')" = 1 ] ||
+          cbx_fail "SHA256SUMS.sig of $CBX_GUARD_VERSION holds more than one signature, and a release has one: not running the binary"
+        cbx_signed=$(printf '%s\n' "$cbx_status" | awk '$1 == "[GNUPG:]" && $2 == "NOTATION_NAME" { n = ($3 == "cloudguard-version@cloudbooster.io") } $1 == "[GNUPG:]" && $2 == "NOTATION_DATA" && n { print $3 }')
+        [ -n "$cbx_signed" ] ||
+          cbx_fail "SHA256SUMS of $CBX_GUARD_VERSION is signed, but its signature names no release, so it was signed before releases named their version: set version to the release this action was copied from"
+        [ "$cbx_signed" = "$CBX_GUARD_VERSION" ] ||
+          cbx_fail "SHA256SUMS of $CBX_GUARD_VERSION is signed for $(printf '%s' "$cbx_signed" | tr '\n' ' '), not $CBX_GUARD_VERSION: the registry served another release. Not running the binary"
+        echo "cbx-guard: SHA256SUMS of $CBX_GUARD_VERSION is signed by cloudguard's release key $cbx_key_fpr, for $CBX_GUARD_VERSION"
+        cbx_verify "$cbx_tmp" SHA256SUMS "$cbx_asset"
+        # A pinned checksum is checked as well, never instead of the signed SHA256SUMS.
+        if [ -n "$CBX_GUARD_SHA256" ]; then
+          echo "$CBX_GUARD_SHA256  $cbx_asset" > "$cbx_tmp/SHA256SUMS.pinned"
+          cbx_verify "$cbx_tmp" SHA256SUMS.pinned "$cbx_asset"
+        fi
+        chmod +x "$cbx_tmp/$cbx_asset"
+        cbx_got=$("$cbx_tmp/$cbx_asset" --version)
+        [ "$cbx_got" = "cloudguard $CBX_GUARD_VERSION" ] ||
+          cbx_fail "the binary reports '$cbx_got', not 'cloudguard $CBX_GUARD_VERSION'"
+        echo "$cbx_got"
+        echo "bin=$cbx_tmp/$cbx_asset" >> "$GITHUB_OUTPUT"
+
+    - name: cloudguard check --remote
+      shell: bash
+      env:
+        CLOUDGUARD: ${{ steps.download.outputs.bin }}
+        CBX_GUARD_TOKEN: ${{ inputs.token }}
+        CBX_GUARD_API_URL: ${{ inputs.api-url }}
+        CBX_GUARD_PLAN: ${{ inputs.plan-path }}
+        CBX_GUARD_ACCOUNT: ${{ inputs.account }}
+        CBX_GUARD_FAIL_ON: ${{ inputs.fail-on }}
+        CBX_GUARD_ARGS: ${{ inputs.args }}
+      # The CLI reads CBX_GUARD_TOKEN and CBX_GUARD_API_URL from the environment, and finds the pull
+      # request from GITHUB_REPOSITORY and the GITHUB_EVENT_PATH payload.
+      run: |
+        set -euo pipefail
+        # No --fail-on unless set: the API then gates on the repository's gate tiers (CB-1048).
+        fail_on=""
+        if [ -n "$CBX_GUARD_FAIL_ON" ]; then
+          case "$CBX_GUARD_FAIL_ON" in
+            critical | high | watch | clean) fail_on="--fail-on $CBX_GUARD_FAIL_ON" ;;
+            *)
+              echo "::error title=cbx-guard::fail-on must be critical, high, watch or clean, or empty (got '$CBX_GUARD_FAIL_ON')"
+              exit 2
+              ;;
+          esac
+        fi
+        # shellcheck disable=SC2086 # fail_on and CBX_GUARD_ARGS are lists of flags.
+        "$CLOUDGUARD" check "$CBX_GUARD_PLAN" --remote --account "$CBX_GUARD_ACCOUNT" $fail_on $CBX_GUARD_ARGS
